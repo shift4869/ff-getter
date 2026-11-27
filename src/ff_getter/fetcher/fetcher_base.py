@@ -1,9 +1,12 @@
+import random
 import shutil
+import time
 from logging import INFO, getLogger
 from pathlib import Path
 
 import orjson
 from tweeterpy import TweeterPy
+from tweeterpy.core.resources import XOperations
 
 from ff_getter.util import FFtype, find_values
 from ff_getter.value_object.user_name import UserName
@@ -58,17 +61,8 @@ class FetcherBase:
         self.config_dict = config
         self.twitter = TweeterPy()
         self.session_path.parent.mkdir(parents=True, exist_ok=True)
-        # if Path(self.session_path).exists():
-        #     try:
-        #         self.twitter.load_session(path=str(self.session_path))
-        #     except Exception:
-        #         self.twitter.generate_session(auth_token=self.auth_token)
-        #         self.twitter.save_session(path=Path(self.session_path).parent)
-        # else:
-        #     self.twitter.generate_session(auth_token=self.auth_token)
-        #     self.twitter.save_session(path=Path(self.session_path).parent)
-        self.twitter.generate_session(auth_token=self.auth_token)
-        # self.twitter.save_session(path=Path(self.session_path).parent)
+        # self.twitter.generate_session(auth_token=self.auth_token)
+        self.twitter.login_with_tokens(auth_token=auth_token, csrf_token=ct0)
 
     @property
     def session_path(self) -> Path:
@@ -80,13 +74,57 @@ class FetcherBase:
         """キャッシュファイルパス"""
         return Path(__file__).parent / f"cache/{self.ff_type.value}/"
 
+    def fetch_ff_with_cursor(self) -> list[dict]:
+        fetched_contents = []
+        next_cursor = ""
+        current_cursor = ""
+
+        while True:
+            variables_dict = {
+                "userId": str(self.target_id),
+                "count": 50,
+                "includePromotedContent": False,
+            }
+
+            if next_cursor:
+                variables_dict["cursor"] = next_cursor
+                current_cursor = next_cursor
+
+            response = self.twitter.execute(
+                operation=XOperations.Following if self.ff_type == FFtype.following else XOperations.Followers,
+                variables=variables_dict,
+            )
+
+            # Followingの取得データを追加
+            fetched_contents.append(response["data"])
+
+            # Bottomカーソルを探す
+            content_list = find_values(response, "content")
+            if len(content_list) <= 2:
+                # contentが2つ以下の場合
+                # BottomとTopのカーソル情報のみ=有効レコード無しと判断して探索を打ち切る
+                break
+            for content in content_list:
+                if "__typename" in content and content["__typename"] == "TimelineTimelineCursor":
+                    if "cursorType" in content and content["cursorType"] == "Bottom":
+                        next_cursor = content["value"]
+                        break
+            if not next_cursor:
+                break
+            if current_cursor == next_cursor:
+                break
+
+            time.sleep(random.uniform(0.1, 0.5))
+
+        return fetched_contents
+
     def fetch_jsons(self) -> list[dict]:
         """fetch
 
         Returns:
             list[dict]: fetch したff情報辞書を格納したリスト
         """
-        logger.info(f"Fetched {self.ff_type.value} by TAC -> start")
+        logger.info(f"Fetched {self.ff_type.value} by TP -> start")
 
         # キャッシュ保存場所の準備
         base_path = Path(self.cache_path)
@@ -106,23 +144,30 @@ class FetcherBase:
                 json_dict = orjson.loads(cache_file_path.read_bytes())
                 fetched_contents.append(json_dict)
         else:
-            # scraper = Scraper(cookies={"ct0": self.ct0, "auth_token": self.auth_token}, pbar=False)
-            if self.ff_type == FFtype.following:
-                # fetched_contents = scraper.following([self.target_id])
-                fetched_contents = self.twitter.get_friends(self.target_id, False, True)
-            elif self.ff_type == FFtype.follower:
-                # fetched_contents = scraper.followers([self.target_id])
-                fetched_contents = self.twitter.get_friends(self.target_id, True, False)
+            # if self.ff_type == FFtype.following:
+            #     fetched_contents = self.twitter.following(str(self.target_id))
+            # elif self.ff_type == FFtype.follower:
+            #     fetched_contents = self.twitter.followers(str(self.target_id))
+            fetched_contents = self.fetch_ff_with_cursor()
 
-        if "data" not in fetched_contents:
-            logger.info(f"Fetching failed, fetched_contents is not contain 'data' structure -> abort")
+        if not fetched_contents:
+            logger.info(f"Fetching failed -> abort")
             logger.info(f"Getting {self.ff_type.value} fetched -> abort")
-            logger.info(f"Fetched {self.ff_type.value} by TAC -> abort")
+            logger.info(f"Fetched {self.ff_type.value} by TP -> abort")
             return []
 
-        fetched_data = fetched_contents["data"]
-        logger.info(f"{len(fetched_data)} {self.ff_type.value} fetched.")
-        logger.info(f"Getting {self.ff_type.value} fetched -> done")
+        fetched_data = []
+        if self.is_debug:
+            fetched_data = fetched_contents
+        else:
+            for fetched_content in fetched_contents:
+                content_list = find_values(fetched_content, "content")
+                for content in content_list:
+                    if "__typename" in content and content["__typename"] == "TimelineTimelineCursor":
+                        continue
+                    fetched_data.append(content)
+            logger.info(f"{len(fetched_data)} {self.ff_type.value} fetched.")
+            logger.info(f"Getting {self.ff_type.value} fetched -> done")
 
         # キャッシュに保存
         for i, content in enumerate(fetched_data):
@@ -136,7 +181,7 @@ class FetcherBase:
             json_dict = orjson.loads(Path(base_path / f"content_cache{i}.txt").read_bytes())
             result.append(json_dict)
 
-        logger.info(f"Fetched {self.ff_type.value} by TAC -> done")
+        logger.info(f"Fetched {self.ff_type.value} by TP -> done")
         return result
 
     def interpret_json(self, json_dict: dict) -> dict:
@@ -146,18 +191,20 @@ class FetcherBase:
 
         match json_dict:
             case {
-                "content": {
-                    "itemContent": {"user_results": {"result": result}},
-                },
+                "itemContent": {"user_results": {"result": result}},
             }:
-                id_str = result["rest_id"]
-                name = result["core"]["name"]
-                screen_name = result["core"]["screen_name"]
-                return {
-                    "id_str": id_str,
-                    "name": name,
-                    "screen_name": screen_name,
-                }
+                try:
+                    id_str = result["rest_id"]
+                    name = result["legacy"]["name"]
+                    screen_name = result["legacy"]["screen_name"]
+                    return {
+                        "id_str": id_str,
+                        "name": name,
+                        "screen_name": screen_name,
+                    }
+                except KeyError:
+                    # UserUnavailable
+                    return {}
         return {}
 
     def to_convert(self, fetched_jsons: list[dict]) -> FollowingList | FollowerList:
@@ -184,8 +231,6 @@ class FetcherBase:
         # 辞書パース
         data_list: list[Following] | list[Follower] = []
         for fetched_json in fetched_jsons:
-            # entries: list[dict] = find_values(fetched_json, "entries", True)
-            # for entry in entries:
             data_dict = self.interpret_json(fetched_json)
             if not data_dict:
                 continue
@@ -229,6 +274,10 @@ if __name__ == "__main__":
     import pprint
 
     logging.config.fileConfig("./log/logging.ini", disable_existing_loggers=False)
+    for name in logging.root.manager.loggerDict:
+        if "ff_getter" not in name and "__main__" not in name:
+            getLogger(name).disabled = True
+
     CONFIG_FILE_NAME = "./config/ff_getter_config.json"
     config = orjson.loads(Path(CONFIG_FILE_NAME).read_bytes())
 

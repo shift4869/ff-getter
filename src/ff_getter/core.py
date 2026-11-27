@@ -77,7 +77,7 @@ class Core:
             # (1)ffを取得
             following_list = None
             follower_list = None
-            logger.info(Msg.TAC_MODE())
+            logger.info(Msg.TP_MODE())
 
             logger.info(Msg.GET_FOLLOWING_LIST_START())
             following_fetcher = FollowingFetcher(self.config)
@@ -159,6 +159,12 @@ class Core:
 
         except Exception as e:
             logger.error(e)
+            is_notify = self.config["notification"]["is_notify"]
+            if is_notify:
+                notification.notify(
+                    title="ffgetter",
+                    message=f"{type(e).__name__}: {e}",
+                )
             return Result.failed
         logger.info(Msg.CORE_RUN_DONE())
         return Result.success

@@ -18,7 +18,7 @@ class Message(Enum):
     CORE_RUN_START = "Core run -> start"
     CORE_RUN_DONE = "Core run -> done"
 
-    TAC_MODE = "TAC mode ..."
+    TP_MODE = "TP mode ..."
 
     GET_FOLLOWING_LIST_START = "Getting following list -> start"
     GET_FOLLOWING_LIST_DONE = "Getting following list-> done"
